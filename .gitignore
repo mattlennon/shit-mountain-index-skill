@@ -1,0 +1,11 @@
+# Test fixtures and outputs
+tests/fixtures/
+tests/.out/
+
+# Generated artifacts
+shit-mountain-report.md
+shit-mountain-card.svg
+
+# Python
+__pycache__/
+*.pyc
