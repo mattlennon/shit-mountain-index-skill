@@ -1,17 +1,25 @@
-# Shit Mountain Index — Metric Definitions (v0.1, frozen)
+# Shit Mountain Index — Metric Definitions (v0.1 anchors, frozen; v0.1.1 parsing fixes)
 
 Eight language-agnostic metrics. Each maps a raw value linearly onto
 `[0, 12.5]` points between its zero anchor and its full-marks anchor
 (values past the anchors are clamped). Total score: 0–100, **higher = worse**.
 Changing any threshold requires a version bump so old scores stay comparable.
+All scoring anchors are unchanged since v0.1; v0.1.1 fixed three measurement
+bugs (see each metric's v0.1.1 note).
 
 ## Scope of measurement
 
 - Population: git-tracked text files (`git ls-files`), excluding binary files
   (NUL byte in the first 8 KiB), `*.lock`, `*.min.*`, and `*.pb.go`
   (lock/minified/generated artifacts).
-- Empty repositories, non-git directories and repositories with no commits are
-  refused with a friendly error and a non-zero exit code.
+- The scoring target is always the **repository root**: a subdirectory path
+  is normalized to its `git rev-parse --show-toplevel` (announced on stderr)
+  and the whole repository is scored. (Before v0.1.1 a subdirectory — or any
+  directory inside a parent repository — was silently scored as an empty
+  0-point repository.)
+- Empty repositories, non-git directories, repositories without commits and
+  repositories without a single trackable text file are refused with a
+  friendly error and a non-zero exit code.
 - Small samples (< 10 source files or < 20 commits) are still scored, but the
   report and the card carry the note "样本量不足，分数仅供娱乐".
 
@@ -47,9 +55,14 @@ Changing any threshold requires a version bump so old scores stay comparable.
 ### 4. Commit message quality (提交信息质量)
 
 - Raw value: share of low-information subjects from `git log --format=%s`.
-  A subject counts as low-info when it is shorter than 10 characters or fully
-  matches a garbage pattern (`fix`, `update`, `wip`, `test`, `tmp`, bare
-  numbers, and similar filler, case-insensitive).
+  A subject counts as low-info when it is shorter than the length floor or
+  fully matches a garbage pattern (`fix`, `update`, `wip`, `test`, `tmp`,
+  bare numbers, and similar filler, case-insensitive).
+- Length floor is CJK-aware: 10 characters for ASCII subjects, 6 characters
+  for subjects containing CJK text (a Chinese character carries roughly
+  twice the information of an ASCII letter; without this split, every
+  well-worded short Chinese subject was graded low-info — a systematic bias
+  against CJK repositories). *(v0.1.1 fix; anchors unchanged.)*
 - Anchors: ≤ 5% → 0 points; ≥ 60% → 12.5 points.
 - Rationale: every project has some "fix" commits (hence the 5% zero anchor);
   past 60% the history is archaeologically useless.
@@ -67,6 +80,9 @@ Changing any threshold requires a version bump so old scores stay comparable.
 - Raw value: test lines / non-test lines. Test files are detected by path
   heuristics: `test*/` directories, `*_test.*`, `test_*.*`, `*.test.*` names.
 - Anchors (reverse): ratio ≥ 40% → 0 points; ratio 0% → 12.5 points.
+- A repository with zero non-test lines scores 0 points on this metric:
+  there is nothing untested to punish. (Before v0.1.1 an all-tests
+  repository scored full marks here.)
 - Rationale: 40% test-to-code is a healthy bar for line-count-based heuristics;
   zero tests is zero safety net.
 
@@ -75,9 +91,11 @@ Changing any threshold requires a version bump so old scores stay comparable.
 - Raw value: share of in-scope files whose last modification is older than
   1 year.
 - Anchors: 0% → 0 points; ≥ 40% → 12.5 points.
-- Algorithm: one batched `git log --format='%ct' --name-only` scan (newest
+- Algorithm: one batched `git log --format='T%ct' --name-only` scan (newest
   first); the first appearance of each path is its last modification time.
-  Never one `git log` per file.
+  The literal `T` prefix distinguishes timestamp lines from file lines —
+  with bare `%ct`, a numeric filename such as `123` was misparsed as a
+  timestamp. *(v0.1.1 fix.)* Never one `git log` per file.
 - Rationale: files nobody has touched for a year are either done or dead, and
   nobody dares to find out which.
 
@@ -117,6 +135,9 @@ Changing any threshold requires a version bump so old scores stay comparable.
 - Test-path heuristics only cover English-ish naming. Non-English test
   directories such as `ceshi/` (拼音) are missed, understating the test ratio
   and inflating the score. Accepted in v0.1.
+- Ancestral-code blame parsing switched from `--line-porcelain` (metadata
+  per line) to chunk-level `--porcelain` (metadata per commit) in v0.1.1 —
+  identical results, ~10x less git output on large files.
 - "Source file" is defined by exclusion, not by language detection; prose
   documentation counts toward line totals.
 - Top-3 file ranking attributes only the file-level metrics (monolith, TODO,

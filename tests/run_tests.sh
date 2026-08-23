@@ -85,10 +85,63 @@ assert_range "mixed: score in mid range" "$s" 30 70
 check_common "mixed" "$OUT/mixed"
 
 echo "== Non-git directory rejection =="
-rm -rf "$OUT/notgit"
-mkdir -p "$OUT/notgit"
-"$PY" "$ROOT/shitshan.py" "$OUT/notgit" -o "$OUT/notgit-out" > /dev/null 2>&1
-[ $? -ne 0 ] && ok "non-git directory rejected with non-zero exit" || bad "non-git directory accepted"
+# Must live OUTSIDE any git repository: when this skill repo itself is a git
+# repo, a not-git dir inside it would resolve to the parent repo and the old
+# script silently scored it as an empty 0-point repository.
+NOTGIT="$(mktemp -d)"
+r=0; "$PY" "$ROOT/shitshan.py" "$NOTGIT" -o "$OUT/notgit-out" > /dev/null 2>&1 || r=$?
+[ "$r" -ne 0 ] && ok "non-git directory rejected with non-zero exit" || bad "non-git directory accepted"
+rm -rf "$NOTGIT"
+
+echo "== Subdirectory normalization & empty-repo defense =="
+# A subdirectory of a real repo must be normalized to the repo root and
+# still score the whole repository (not a silent empty 0-point run).
+r=0; "$PY" "$ROOT/shitshan.py" "$FIX/clean/src" -o "$OUT/subdir" > /dev/null 2>&1 || r=$?
+if [ "$r" -eq 0 ] && grep -q "21 个源码文件" "$OUT/subdir/shit-mountain-report.md"; then
+  ok "subdirectory normalized to repo root (whole repo scored)"
+else
+  bad "subdirectory not normalized to repo root"
+fi
+# A repo with commits but zero trackable text files must be refused.
+EMPTY="$(mktemp -d)"
+git -C "$EMPTY" init -q -b main
+git -C "$EMPTY" -c user.name=T -c user.email=t@t commit -q --allow-empty -m "init"
+r=0; "$PY" "$ROOT/shitshan.py" "$EMPTY" -o "$OUT/empty-out" > /dev/null 2>&1 || r=$?
+[ "$r" -ne 0 ] && ok "text-file-less repo rejected with non-zero exit" || bad "text-file-less repo accepted"
+rm -rf "$EMPTY"
+
+echo "== Unit: CJK-aware low-info & numeric-filename zombie parsing =="
+ROOT="$ROOT" "$PY" - <<'PYEOF'
+import os, subprocess, sys, tempfile, time
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT"])
+import shitshan
+
+# CJK-aware low-info (v0.1.1): Chinese subjects carry ~2x info per char,
+# so the length floor is 6 for CJK vs 10 for ASCII.
+assert shitshan.is_low_info("fix") is True
+assert shitshan.is_low_info("wip draft") is True
+assert shitshan.is_low_info("123") is True
+assert shitshan.is_low_info("Add payment retry with exponential backoff") is False
+assert shitshan.is_low_info("修复登录超时问题") is False   # 8 CJK chars, meaningful
+assert shitshan.is_low_info("修一下") is True              # 3 CJK chars < 6-char floor
+assert shitshan.is_low_info("适配搜索接口变更") is False   # real-world efinance subject
+
+# Numeric-filename zombie parsing (v0.1.1): a bare %ct line used to be told
+# apart from file lines by isdigit(), so a file named "123" was swallowed as
+# a timestamp. With the T-prefixed format it must parse as a fresh file.
+with tempfile.TemporaryDirectory() as d:
+    def g(*a):
+        subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+    g("init", "-q", "-b", "main")
+    Path(d, "123").write_text("hello\n", encoding="utf-8")
+    g("add", "-A")
+    g("-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init")
+    zombies = shitshan.zombie_files(Path(d), {"123"}, time.time())
+    assert "123" not in zombies, f"numeric filename misparsed as timestamp: {zombies}"
+print("unit-ok")
+PYEOF
+if [ $? -eq 0 ]; then ok "unit: CJK low-info + numeric-filename zombie"; else bad "unit: CJK low-info + numeric-filename zombie"; fi
 
 echo
 echo "== Result: $PASS passed, $FAIL failed =="

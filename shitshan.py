@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import NoReturn
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "0.1"
+VERSION = "0.1.1"
 
 # ---------------------------------------------------------------------------
 # Frozen scoring configuration (v0.1). Changing any threshold requires a
@@ -87,6 +87,16 @@ LOW_INFO_RE = re.compile(
     r"tweak|minor|asdf|qwer?|abc|ok|yes|no|\d+)[\s\d.\-_]*$",
     re.IGNORECASE,
 )
+# CJK characters (plus kana, hangul, fullwidth forms) carry roughly twice the
+# information per character as ASCII letters: a 6-char Chinese subject says
+# more than a 6-char English one. Without this split, every reasonably-worded
+# Chinese commit message under 10 chars would be graded "low-info" — a
+# systematic bias against CJK repositories (fixed in v0.1.1).
+CJK_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]"
+)
+LOW_INFO_MIN_ASCII = 10
+LOW_INFO_MIN_CJK = 6
 
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -186,7 +196,13 @@ def weighted_sample(items: list, weights: list[int], k: int, rng: random.Random)
 
 
 def blame_sample(repo: Path, files: list[FileInfo], head_hash: str, now: float) -> dict:
-    """Metric 3: sampled git blame with a per-file timeout and a total timebox."""
+    """Metric 3: sampled git blame with a per-file timeout and a total timebox.
+
+    Uses chunk-level `--porcelain` instead of `--line-porcelain`: metadata is
+    emitted once per commit rather than once per line (~10x less output on
+    large files). Chunks of an already-seen commit carry only a header line,
+    so commit->author-time is remembered in a dict and each header's line
+    count (column 4, default 1) is settled against it."""
     candidates = [f for f in files if f.lines > 0]
     rng = random.Random(int(head_hash, 16))  # seed = HEAD hash: reproducible per repo
     sample = weighted_sample(candidates, [f.lines for f in candidates], BLAME_SAMPLE_MAX, rng)
@@ -194,12 +210,13 @@ def blame_sample(repo: Path, files: list[FileInfo], head_hash: str, now: float) 
     t0 = time.monotonic()
     total = ancestral = skipped = 0
     per_file: dict[str, tuple[int, int]] = {}
+    header_re = re.compile(r"^([0-9a-f]{40}) (\d+) (\d+)(?: (\d+))?")
     for idx, f in enumerate(sample):
         if time.monotonic() - t0 > BLAME_TIME_BUDGET:
             skipped += len(sample) - idx
             break
         try:
-            r = git(repo, ["blame", "--line-porcelain", "--", f.path], timeout=BLAME_FILE_TIMEOUT)
+            r = git(repo, ["blame", "--porcelain", "--", f.path], timeout=BLAME_FILE_TIMEOUT)
         except subprocess.TimeoutExpired:
             skipped += 1
             continue
@@ -207,11 +224,25 @@ def blame_sample(repo: Path, files: list[FileInfo], head_hash: str, now: float) 
             skipped += 1
             continue
         ft = fa = 0
+        sha_time: dict[str, int] = {}
+        pending_sha = ""
+        pending_num = 0
         for ln in r.stdout.splitlines():
-            if ln.startswith("author-time "):
-                ft += 1
-                if int(ln[len("author-time "):]) < cutoff:
-                    fa += 1
+            m = header_re.match(ln)
+            if m:
+                # settle the previous chunk, then start a new one
+                if pending_sha:
+                    ft += pending_num
+                    if sha_time.get(pending_sha, -1) < cutoff:
+                        fa += pending_num
+                pending_sha = m.group(1)
+                pending_num = int(m.group(4) or 1)
+            elif ln.startswith("author-time ") and pending_sha:
+                sha_time[pending_sha] = int(ln[len("author-time "):])
+        if pending_sha:  # settle the final chunk
+            ft += pending_num
+            if sha_time.get(pending_sha, -1) < cutoff:
+                fa += pending_num
         total += ft
         ancestral += fa
         per_file[f.path] = (fa, ft)
@@ -257,6 +288,16 @@ def duplicate_coverage(files: list[FileInfo]) -> tuple[int, int, dict[str, tuple
     return sum(c for c, _ in per_file.values()), clean_total, per_file
 
 
+def is_low_info(subject: str) -> bool:
+    """Low-information subject: shorter than the length floor (CJK-aware)
+    or fully matching the filler pattern (`fix`, `wip`, bare digits, ...)."""
+    t = subject.strip()
+    if not t:
+        return True
+    floor = LOW_INFO_MIN_CJK if CJK_RE.search(t) else LOW_INFO_MIN_ASCII
+    return len(t) < floor or bool(LOW_INFO_RE.match(t))
+
+
 def commit_stats(repo: Path) -> tuple[list[str], int]:
     """Commit subjects plus the number of bomb commits (>500 added+deleted lines)."""
     subjects = git(repo, ["log", "--format=%s"]).stdout.splitlines()
@@ -282,17 +323,20 @@ def commit_stats(repo: Path) -> tuple[list[str], int]:
 
 
 def zombie_files(repo: Path, in_scope: set[str], now: float) -> set[str]:
-    """Metric 7: one full `git log --format=%ct --name-only` scan; the first
-    appearance of a path (newest-first order) is its last modification time."""
-    out = git(repo, ["log", "--format=%ct", "--name-only"]).stdout
+    """Metric 7: one full `git log --format=T%ct --name-only` scan; the first
+    appearance of a path (newest-first order) is its last modification time.
+    The literal 'T' prefix distinguishes timestamp lines from file lines —
+    a bare `%ct` would misparse numeric filenames like '123' as timestamps
+    (fixed in v0.1.1)."""
+    out = git(repo, ["log", "--format=T%ct", "--name-only"]).stdout
     last_mod: dict[str, int] = {}
     ts: int | None = None
     for ln in out.splitlines():
         s = ln.strip()
         if not s:
             continue
-        if s.isdigit():
-            ts = int(s)
+        if s.startswith("T") and s[1:].isdigit():
+            ts = int(s[1:])
         elif ts is not None and s not in last_mod:
             last_mod[s] = ts
     cutoff = now - ZOMBIE_AGE_SEC
@@ -372,8 +416,16 @@ def main() -> int:
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         die(f"目录不存在：{repo}")
-    if git(repo, ["rev-parse", "--git-dir"]).returncode != 0:
+    # Normalize to the repository root: a subdirectory (or any dir inside a
+    # parent repo) used to be silently scored as an empty 0-point repository
+    # instead of being refused (fixed in v0.1.1).
+    top = git(repo, ["rev-parse", "--show-toplevel"])
+    if top.returncode != 0:
         die(f"{repo} 不是一个 git 仓库。")
+    toplevel = Path(top.stdout.strip()).resolve()
+    if toplevel != repo:
+        print(f"提示：{repo} 不是仓库根目录，已改为评估整个仓库：{toplevel}", file=sys.stderr)
+        repo = toplevel
     head = git(repo, ["rev-parse", "HEAD"])
     if head.returncode != 0:
         die("这个仓库还没有任何提交，屎山尚未成形，无可评分。")
@@ -388,10 +440,14 @@ def main() -> int:
     today = datetime.now().strftime("%Y-%m-%d")
 
     files = collect_files(repo)
+    if not files:
+        die("仓库里没有可评估的文本文件——评个寂寞。请确认仓库确实包含源码。")
     subjects, bombs = commit_stats(repo)
     n_commits = len(subjects)
     blame = blame_sample(repo, files, head_hash, now)
     dup_covered, clean_total, dup_pf = duplicate_coverage(files)
+    for f in files:  # free the file contents; only counters are needed from here on
+        f.text_lines = []
     zombies = zombie_files(repo, {f.path for f in files}, now)
 
     n_files = len(files)
@@ -414,9 +470,8 @@ def main() -> int:
     anc_ratio = blame["ancestral"] / blame["total"] if blame["total"] else 0.0
     s3 = score_up(anc_ratio, 0.0, ANCESTRAL_FULL)
 
-    # Metric 4: low-info commit messages
-    low_info = sum(1 for s in subjects
-                   if len(s.strip()) < 10 or LOW_INFO_RE.match(s.strip()))
+    # Metric 4: low-info commit messages (CJK-aware length floor)
+    low_info = sum(1 for s in subjects if is_low_info(s))
     low_ratio = low_info / n_commits if n_commits else 0.0
     s4 = score_up(low_ratio, LOW_INFO_ZERO, LOW_INFO_FULL)
 
@@ -424,9 +479,14 @@ def main() -> int:
     bomb_ratio = bombs / n_commits if n_commits else 0.0
     s5 = score_up(bomb_ratio, 0.0, BOMB_FULL)
 
-    # Metric 6: test ratio (reverse scored)
+    # Metric 6: test ratio (reverse scored). A repository with no source
+    # lines at all gets 0 points — there is nothing untested to punish
+    # (an all-tests repo used to score full marks here; fixed in v0.1.1).
     test_ratio = test_lines / src_lines if src_lines > 0 else 0.0
-    s6 = METRIC_MAX * clamp01((TEST_RATIO_ZERO - test_ratio) / TEST_RATIO_ZERO)
+    if src_lines == 0:
+        s6 = 0.0
+    else:
+        s6 = METRIC_MAX * clamp01((TEST_RATIO_ZERO - test_ratio) / TEST_RATIO_ZERO)
 
     # Metric 7: zombie files
     zombie_ratio = len(zombies) / n_files if n_files else 0.0
